@@ -15,6 +15,8 @@
 # Keep all classes that might use reflection
 -keep class com.bitchat.android.favorites.** { *; }
 -keep class com.bitchat.android.nostr.** { *; }
+-keep class com.bitchat.android.geohash.** { *; }
+-keep class com.bitchat.android.services.SeenMessageStore$* { *; }
 -keep class com.bitchat.android.identity.** { *; }
 
 # Room loads generated database implementations by name and invokes their no-argument

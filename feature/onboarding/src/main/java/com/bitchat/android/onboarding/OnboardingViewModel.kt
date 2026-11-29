@@ -182,6 +182,8 @@ class OnboardingViewModel @Inject constructor(
             }
             SystemEvent.BluetoothOff -> handleBluetoothDisabled(BLUETOOTH_TURNED_OFF_MESSAGE)
             is SystemEvent.LocationChanged -> {
+                val step = _uiState.value.step
+                if (step != OnboardingStep.LOCATION && step != OnboardingStep.CHECKING) return
                 if (event.enabled) {
                     handleLocationEnabled()
                 } else {
