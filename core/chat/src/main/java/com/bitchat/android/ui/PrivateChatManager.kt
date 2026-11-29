@@ -284,8 +284,13 @@ class PrivateChatManager(
             )
             messageManager.addMessage(systemMessage)
 
-            // End private chat if currently in one with this peer
-            if (state.getSelectedPrivateChatPeerValue() == peerID) {
+            val selected = state.getSelectedPrivateChatPeerValue()
+            val sameConversation = selected == peerID || (
+                selected != null &&
+                    com.bitchat.android.services.ContactDirectory.canonicalConversationId(selected)
+                        .equals(com.bitchat.android.services.ContactDirectory.canonicalConversationId(peerID), ignoreCase = true)
+                )
+            if (sameConversation) {
                 endPrivateChat()
             }
 

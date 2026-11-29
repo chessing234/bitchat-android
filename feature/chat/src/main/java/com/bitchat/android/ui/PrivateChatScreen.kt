@@ -130,7 +130,7 @@ fun PrivateChatScreen(
             var isScrolledUp by remember { mutableStateOf(false) }
 
             // Input section state, declared here so a sent message can clear it.
-            var messageText by remember(peerID) {
+            var messageText by remember {
                 mutableStateOf(
                     androidx.compose.ui.text.input.TextFieldValue(
                         viewModel.draft(peerID)

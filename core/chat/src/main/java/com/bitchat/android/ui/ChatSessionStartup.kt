@@ -183,6 +183,8 @@ class ChatSessionStartup @Inject constructor(
             conversationDirectory::stopFavoriteTracking,
             geohashSession::shutdownUiSubscriptions,
             { appStateStore.setSelectedPrivateChatPeer(null) },
+            { contactDirectory.initialize(context) { null } },
+            { messageRouterProvider.get().onMessageExpired = null },
         ).forEach { step ->
             try {
                 step()

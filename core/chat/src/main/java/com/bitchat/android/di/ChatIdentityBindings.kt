@@ -11,6 +11,7 @@ import com.bitchat.android.services.MessageRouterHolder
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.EntryPoint
+import dagger.hilt.EntryPoints
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import javax.inject.Provider
@@ -44,7 +45,11 @@ object ChatIdentityBindings {
     @Provides
     @CurrentIdentity
     fun messageRouter(holder: IdentityHolder, @CurrentIdentity mesh: Provider<MeshService>): MessageRouter =
-        holder.entryPoint<ChatIdentityEntryPoint>().routerHolder().getOrAttach(mesh.get())
+        holder.useCurrent { component ->
+            val router = EntryPoints.get(component, ChatIdentityEntryPoint::class.java).routerHolder()
+            // mesh.get() reads the holder again; the lock is reentrant, so it is this identity.
+            router.getOrAttach(mesh.get())
+        }
 
     @Provides
     @CurrentIdentity
