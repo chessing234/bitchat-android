@@ -175,6 +175,11 @@ class PanicClear @Inject constructor(
         }
         reached("admission stopped")
 
+        // Drop relay subscriptions before the screen goes blank, so an event already on the main
+        // dispatcher cannot refill the store while the frame is waiting to clear.
+        stage("geohash relays") { old.geohashSession.panicReleaseRelays() }
+        reached("relays released")
+
         // 3. Blank the screen at once. The steps that follow are slow, and someone under duress must
         // not see messages during them.
         stage("store") { old.appStateStore.clear() }
@@ -189,11 +194,6 @@ class PanicClear @Inject constructor(
             complete = false
         }
         reached("frame blanked")
-        // What lives in the process rather than in the identity, which the wipe by location cannot
-        // reach: the subscriptions on the process-wide relay manager. The identity storage managers
-        // built so far are fenced in step 5, inside the storage lock.
-        stage("geohash relays") { old.geohashSession.panicReleaseRelays() }
-        reached("relays released")
 
         // 4. The old mesh stops and reports to nobody before its identity ends.
         stage("old mesh") {

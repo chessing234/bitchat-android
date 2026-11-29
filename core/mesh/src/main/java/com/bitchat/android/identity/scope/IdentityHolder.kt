@@ -38,6 +38,13 @@ class IdentityHolder @Inject constructor(
     val current: IdentityComponent
         get() = synchronized(lock) { component ?: buildNext() }
 
+    /**
+     * Runs [block] while the identity lock is held, so nested reads of [current] see this identity.
+     */
+    fun <T> useCurrent(block: (IdentityComponent) -> T): T = synchronized(lock) {
+        block(component ?: buildNext())
+    }
+
     /** Says that this identity is being wiped. [replace] or [cancelEnding] ends that. */
     fun beginEnding() {
         _ending.value = true
@@ -74,7 +81,13 @@ class IdentityHolder @Inject constructor(
         }
         val wiped = wipe()
         val built = wiped && failed.isEmpty()
-        if (built) buildNext()
+        if (built) {
+            buildNext()
+        } else if (!marker.pending) {
+            // A confirmed wipe that still failed teardown must not open a window where the next
+            // read builds an identity: wipe() may already have cleared the marker.
+            marker.set()
+        }
         Replaced(failed, built)
     }
 
