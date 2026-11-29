@@ -195,9 +195,11 @@ class MainActivity : OrientationAwareActivity() {
         // State saved before a panic may name the ended identity. After any panic the next Activity
         // starts without saved state, once: no save can be shown to be the new identity's, since the
         // screens move to it in composition, after the session has.
-        val restored = savedInstanceState.takeUnless { StartupWipe.takeStaleSavedScreens(this) }
+        val screensStale = StartupWipe.takeStaleSavedScreens(this)
+        val restored = savedInstanceState.takeUnless { screensStale }
         super.onCreate(restored)
-        intentHandled = restored?.getBoolean(STATE_INTENT_HANDLED) ?: false
+        // A stale bundle also means the launch intent belongs to the wiped identity.
+        intentHandled = screensStale || (restored?.getBoolean(STATE_INTENT_HANDLED) ?: false)
         foregroundServiceStart = ForegroundServiceStartRetry(lifecycle) {
             com.bitchat.android.service.MeshForegroundService.start(applicationContext)
         }
@@ -588,6 +590,7 @@ class MainActivity : OrientationAwareActivity() {
                     }
                     val geohashChannel = com.bitchat.android.geohash.GeohashChannel(level, geohash)
                     val channelId = com.bitchat.android.geohash.ChannelID.Location(geohashChannel)
+                    chatState.get().setCurrentChannel(null)
                     geohashSession.get().selectLocationChannel(channelId)
                     
                     // Update current geohash state for notifications
@@ -609,8 +612,8 @@ class MainActivity : OrientationAwareActivity() {
         // and otherwise from onNewIntent once onboarding is complete.
         // A sheet is never under anything, so unwind to chat first. When chat
         // is not on the stack the result is false and nothing changes.
-        navigator.popTo(ChatRoute)
-        navigator.goTo(VerificationRoute(chatState.get().selectedPrivateChatPeer.value))
+        if (!navigator.popTo(ChatRoute)) return
+        navigator.goTo(VerificationRoute(peerID = null))
         val qr = verificationService.get().verifyScannedQR(uri.toString())
         if (qr != null) {
             verificationHandler.get().beginQRVerification(qr)

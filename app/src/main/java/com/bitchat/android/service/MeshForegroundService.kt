@@ -187,6 +187,11 @@ class MeshForegroundService : Service() {
 
         // Notification content is driven by peer-state changes, not a permanent timer.
         // The service outlives an identity, so it follows the store of each one.
+        ensureUpdateJob()
+    }
+
+    private fun ensureUpdateJob() {
+        if (updateJob?.isActive == true) return
         updateJob = scope.launch {
             identityHolder.generation.collectLatest {
                 appStateStore.get().peers
@@ -210,6 +215,7 @@ class MeshForegroundService : Service() {
         if (isShuttingDown && intent?.action == ACTION_START) {
             shutdownCoordinator.cancelPendingShutdown()
             isShuttingDown = false
+            ensureUpdateJob()
         }
         if (isShuttingDown && intent?.action != ACTION_QUIT) {
             return START_NOT_STICKY
