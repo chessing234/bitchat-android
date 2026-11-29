@@ -199,7 +199,7 @@ class GeohashBookmarksStore @Inject constructor(
                     pickNameForLength(gh.length, a)
                 }
 
-                if (!name.isNullOrEmpty()) {
+                if (!name.isNullOrEmpty() && coroutineContext[kotlinx.coroutines.Job]?.isActive != false) {
                     val current = _bookmarkNames.value.toMutableMap()
                     current[gh] = name
                     _bookmarkNames.value = current
