@@ -63,7 +63,12 @@ fun DmScreen(
 ) {
     val context = LocalContext.current
     val privateMessages by appStateStore.privateMessages.collectAsState()
-    val messages = privateMessages[peerID] ?: emptyList()
+    val messages = privateMessages[peerID]
+        ?: privateMessages.entries.firstOrNull { (id, _) ->
+            com.bitchat.android.services.ContactDirectory.canonicalConversationId(id)
+                .equals(com.bitchat.android.services.ContactDirectory.canonicalConversationId(peerID), ignoreCase = true)
+        }?.value
+        ?: emptyList()
     val mesh = meshHolder.peek()
     val myPeerID = mesh?.myPeerID ?: ""
     val palette = LocalBitchatPalette.current
