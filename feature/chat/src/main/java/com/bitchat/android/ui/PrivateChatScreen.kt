@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bitchat.android.ui.reactions.ReactionPickerHost
+import com.bitchat.android.ui.reactions.rememberReactionPickerState
 import com.bitchat.android.ui.theme.BitchatMotion
 import com.bitchat.android.ui.theme.LocalBitchatPalette
 import kotlinx.coroutines.launch
@@ -55,6 +57,15 @@ fun PrivateChatScreen(
     val isNostrReachableFavorite = uiState.isNostrReachableFavorite
     val isFavorite = uiState.isFavorite
     val theyFavoritedUs = uiState.theyFavoritedUs
+    val isGroupConversation = uiState.isGroup
+    val group = uiState.group
+    var showGroupInfo by remember(peerID) { mutableStateOf(false) }
+    if (showGroupInfo && group != null) {
+        GroupInfoSheet(group, hiltViewModel<GroupsViewModel>(), onDismiss = { showGroupInfo = false })
+    }
+    val reactionPicker = rememberReactionPickerState()
+    val replyLabels = com.bitchat.android.ui.replies.rememberReplyPreviewLabels()
+    val replyTarget by viewModel.replyTarget.collectAsStateWithLifecycle()
 
     // Live voice plays, and is read, only in the conversation on screen. Chat
     // leaves composition under this screen, so this one says so itself,
@@ -129,7 +140,10 @@ fun PrivateChatScreen(
             var forceScrollToBottom by remember { mutableStateOf(false) }
             var isScrolledUp by remember { mutableStateOf(false) }
 
-            // Input section state, declared here so a sent message can clear it.
+            // Input section state, declared here so a sent message can clear it. Not keyed by
+            // the conversation ID: this composition only ever shows the route's conversation,
+            // and its ID changing means it resolved to a contact while open, which must not
+            // replace what is being typed or move the cursor.
             var messageText by remember {
                 mutableStateOf(
                     androidx.compose.ui.text.input.TextFieldValue(
@@ -150,16 +164,23 @@ fun PrivateChatScreen(
             }
 
             MessagesList(
-                messages = uiState.messages,
+                timeline = uiState.messages,
                 currentUserNickname = uiState.nickname,
                 meshService = viewModel.mesh,
                 spamFlagged = remember(context) { context.chatScreenDependencies().spamFilter().flagged },
                 modifier = Modifier.weight(1f),
-                conversationKey = "dm:$peerID",
+                // The route's ID, which stays the same when the conversation resolves to a
+                // contact while open, so the list keeps its scroll position then.
+                conversationKey = "dm:$routeConversationID",
+                isGroupConversation = isGroupConversation,
+                replyLabels = replyLabels,
                 forceScrollToBottom = forceScrollToBottom,
                 onScrolledUpChanged = { isUp -> isScrolledUp = isUp },
                 onNicknameClick = { /* handle mention */ },
-                onMessageLongPress = { /* handle long press */ },
+                reactionPicker = reactionPicker,
+                onToggleReaction = { message, emoji ->
+                    onAction(PrivateChatAction.ToggleReaction(message, emoji))
+                },
                 onCancelTransfer = { msg -> onAction(PrivateChatAction.CancelMediaSend(msg.id)) },
                 onImageClick = { _, _, _ -> /* handle image click */ }
             )
@@ -201,7 +222,17 @@ fun PrivateChatScreen(
                 currentChannel = null,
                 nickname = uiState.nickname,
                 colorScheme = colorScheme,
-                showMediaButtons = true
+                // No media in groups, and none to a throwaway geohash identity
+                showMediaButtons = !isGroupConversation && !isNostrPeer,
+                replyTarget = replyTarget,
+                replyAccent = com.bitchat.android.ui.replies.quoteAccentColor(
+                    quotedSender = replyTarget?.sender.orEmpty(),
+                    quoted = replyTarget?.let { target ->
+                        uiState.messages.lastOrNull { it.id == target.messageID }
+                    },
+                    isOwnName = replyTarget?.sender == uiState.nickname
+                ),
+                onCancelReply = { onAction(PrivateChatAction.CancelReply) }
             )
         }
 
@@ -213,20 +244,44 @@ fun PrivateChatScreen(
             color = colorScheme.background
         ) {
             ConversationHeader(
-                leadingIconRes = conversationTransportIcon(
-                    isReachedOverInternet = isNostrPeer || isNostrReachableFavorite,
-                    isWifiAware = uiState.isWifiAware,
-                    isDirect = uiState.isDirect
-                ),
+                leadingIconRes = if (isGroupConversation) {
+                    R.drawable.ic_spec_people
+                } else {
+                    conversationTransportIcon(
+                        isReachedOverInternet = isNostrPeer || isNostrReachableFavorite,
+                        isWifiAware = uiState.isWifiAware,
+                        isDirect = uiState.isDirect
+                    )
+                },
                 leadingIconTint = colorScheme.primary,
                 leadingContentDescription = when {
+                    isGroupConversation -> stringResource(R.string.cd_group_chat)
                     isNostrPeer || isNostrReachableFavorite ->
                         stringResource(R.string.cd_nostr_reachable)
                     else -> null
                 },
-                title = uiState.titleText,
+                title = if (isGroupConversation && group == null) {
+                    stringResource(R.string.private_group)
+                } else {
+                    uiState.titleText
+                },
                 onBack = onBack
             ) {
+                if (group != null) {
+                    ConversationHeaderAction(
+                        onClick = { showGroupInfo = true },
+                        contentDescription = stringResource(R.string.group_info)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            modifier = Modifier.size(HeaderIconSize),
+                            tint = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                // Favorites, verification and the Noise session belong to one peer.
+                if (!isGroupConversation) {
                 ConversationHeaderAction(
                     onClick = { onAction(PrivateChatAction.ToggleFavorite) },
                     contentDescription = if (isFavorite) {
@@ -283,7 +338,26 @@ fun PrivateChatScreen(
                         }
                     }
                 }
+                }
             }
         }
+
+        ReactionPickerHost(
+            state = reactionPicker,
+            menuActions = { message ->
+                // The actions on the author are already offered elsewhere in a private chat.
+                messageMenuActions(
+                    message,
+                    myNickname = uiState.nickname,
+                    onReply = { replied ->
+                        com.bitchat.android.ui.replies.QuotedReplies.target(replied, replyLabels)
+                            ?.let { onAction(PrivateChatAction.StartReply(it)) }
+                    },
+                )
+            },
+            onReact = { message, emoji ->
+                onAction(PrivateChatAction.ToggleReaction(message, emoji))
+            }
+        )
     }
 }

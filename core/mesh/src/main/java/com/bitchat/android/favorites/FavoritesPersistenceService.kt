@@ -51,6 +51,10 @@ data class FavoriteRelationship(
     }
 }
 
+/** Whether learning [theyFavoritedUs] would change what we know about the peer. */
+internal fun FavoriteRelationship?.changesPeerFavoritedUs(theyFavoritedUs: Boolean): Boolean =
+    (this?.theyFavoritedUs ?: false) != theyFavoritedUs
+
 internal fun FavoriteRelationship?.withPeerFavoritedUs(
     noisePublicKey: ByteArray,
     theyFavoritedUs: Boolean,
@@ -72,12 +76,11 @@ internal fun FavoriteRelationship?.withPeerFavoritedUs(
 
 interface FavoritesChangeListener {
     fun onFavoriteChanged(noiseKeyHex: String)
-    fun onAllCleared()
 }
 
 /**
  * Manages favorites with Noise↔Nostr mapping
- * One instance per identity (nothing ends an identity until 10c-2b), matching iOS implementation.
+ * One instance per identity, matching iOS implementation.
  *
  * The constructor does no I/O. [initialize] opens the secure store and loads the saved
  * relationships; until it has succeeded, every public method throws
@@ -270,10 +273,15 @@ class FavoritesPersistenceService @Inject constructor(
     }
 
     /** Update peer favorited-us flag */
-    fun updatePeerFavoritedUs(noisePublicKey: ByteArray, theyFavoritedUs: Boolean) {
+    /**
+     * Records whether the peer favorites us. Returns false when this repeats what we already
+     * knew, e.g. a re-sent or relay-replayed control message, so callers can stay quiet.
+     */
+    fun updatePeerFavoritedUs(noisePublicKey: ByteArray, theyFavoritedUs: Boolean): Boolean {
         checkInitialized()
         val keyHex = ContactIdentityResolver.noiseKeyHex(noisePublicKey)
         val existing = favorites[keyHex]
+        if (!existing.changesPeerFavoritedUs(theyFavoritedUs)) return false
         val updated = existing.withPeerFavoritedUs(noisePublicKey, theyFavoritedUs)
 
         favorites[keyHex] = updated
@@ -281,6 +289,7 @@ class FavoritesPersistenceService @Inject constructor(
         notifyChanged(keyHex)
 
         Log.d(TAG, "Updated peer favorited us for ${keyHex.take(16)}...: $theyFavoritedUs")
+        return true
     }
 
     fun getMutualFavorites(): List<FavoriteRelationship> {
@@ -294,16 +303,6 @@ class FavoritesPersistenceService @Inject constructor(
     fun getAllRelationships(): List<FavoriteRelationship> {
         checkInitialized()
         return favorites.values.toList()
-    }
-
-    fun clearAllFavorites() {
-        checkInitialized()
-        favorites.clear()
-        saveFavorites()
-        peerIdIndex.clear()
-        savePeerIdIndex()
-        Log.i(TAG, "Cleared all favorites")
-        notifyAllCleared()
     }
 
     /** Find Noise key by Nostr pubkey */
@@ -398,10 +397,6 @@ class FavoritesPersistenceService @Inject constructor(
         runCatching { appStateStore.canonicalizePrivateChats() }
         val snapshot = synchronized(listeners) { listeners.toList() }
         snapshot.forEach { runCatching { it.onFavoriteChanged(noiseKeyHex) } }
-    }
-    private fun notifyAllCleared() {
-        val snapshot = synchronized(listeners) { listeners.toList() }
-        snapshot.forEach { runCatching { it.onAllCleared() } }
     }
 }
 

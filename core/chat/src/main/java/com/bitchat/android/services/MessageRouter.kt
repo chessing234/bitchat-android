@@ -20,7 +20,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -113,8 +112,21 @@ class MessageRouter internal constructor(
     // Injectable clock for tests
     internal var clock: () -> Long = { System.currentTimeMillis() }
 
-    // Called with the messageID of queued messages that expired or were evicted
+    /**
+     * Called with the messageID of queued messages that expired or were evicted. The chat session
+     * sets it; the router outlives the session, so the session takes it back with
+     * [clearOnMessageExpired] when it stops.
+     */
+    @Volatile
     var onMessageExpired: ((String) -> Unit)? = null
+
+    /**
+     * Forgets [hook] if it is still the one set. A hook a later session has set since stays, so a
+     * session that stops late takes back only its own. Sessions start and stop on the main thread.
+     */
+    fun clearOnMessageExpired(hook: (String) -> Unit) {
+        if (onMessageExpired === hook) onMessageExpired = null
+    }
 
     /**
      * Points the router at [mesh] and syncs the peer ID, and makes sure the retry scheduler is
@@ -153,8 +165,6 @@ class MessageRouter internal constructor(
             flushOutboxFor(noiseKeyHex)
             ContactIdentityResolver.peerIdForNoiseKeyHex(noiseKeyHex)?.let { flushOutboxFor(it) }
         }
-        override fun onAllCleared() {
-        }
     }
 
     fun sendPrivate(content: String, toPeerID: String, recipientNickname: String, messageID: String): RouteResult {
@@ -190,6 +200,29 @@ class MessageRouter internal constructor(
             if (hasMesh) meshTarget?.let { kickHandshake(conversationID, it, immediate = true) }
             return RouteResult.QUEUED
         }
+    }
+
+    /**
+     * Whether private messages reach this contact through Nostr relays. False for geohash DMs,
+     * which are conversations with a throwaway identity rather than with a contact.
+     */
+    fun canReachOverInternet(peerID: String): Boolean {
+        val conversationID = contactDirectory.canonicalConversationId(peerID)
+        return !geohashAliases.contains(conversationID) &&
+            canSendViaNostr(conversationID)
+    }
+
+    /** Sends through Nostr even if the mesh is available. Returns false if there is no such route. */
+    fun sendOverInternet(
+        content: String,
+        toPeerID: String,
+        recipientNickname: String,
+        messageID: String
+    ): Boolean {
+        if (!canReachOverInternet(toPeerID)) return false
+        val nostrTarget = contactDirectory.resolve(toPeerID).noiseKeyHex ?: toPeerID
+        nostr.sendPrivateMessage(content, nostrTarget, recipientNickname, messageID)
+        return true
     }
 
     fun sendReadReceipt(receipt: ReadReceipt, toPeerID: String) {

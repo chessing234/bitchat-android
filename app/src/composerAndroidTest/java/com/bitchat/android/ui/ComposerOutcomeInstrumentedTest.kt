@@ -20,15 +20,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
+import com.bitchat.android.panic.PanicRestart
 import org.junit.Rule
 import org.junit.Test
 
 class ComposerOutcomeInstrumentedTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    // A panic ends in a restart, which a device test cannot follow. This stands in for it: the
+    // Activity is finished at the restart request, and the test opens the app again.
+    private val restart = PanicRestart()
+    @Before fun installRestart() = restart.install()
+    @After fun uninstallRestart() = restart.uninstall()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val editor = hasSetTextAction() and SemanticsMatcher.expectValue(SemanticsProperties.ImeAction, ImeAction.Send)
     private fun field() = compose.onNode(editor)
-    private fun session() = ChatSessionTestAccess.of(compose.activity)
+    private fun session() = ChatSessionTestAccess.of(PanicRestart.resumedActivity())
     private fun store() = session().panicClear().appStateStore
     private fun start(): PanicClear {
         compose.waitUntil(30_000) { compose.onAllNodes(editor).fetchSemanticsNodes().size == 1 }
@@ -47,6 +55,7 @@ class ComposerOutcomeInstrumentedTest {
     private fun confirm() = compose.onNodeWithText(context.getString(R.string.panic_confirm_action)).performClick()
     private fun ids() = store().publicMessages.value.map { it.id }.toSet()
     private fun awaitOutcome(prior: Set<String>, resource: Int) {
+        restart.awaitAndOpenTheAppAgain()
         compose.waitUntil(30_000) { store().publicMessages.value.any { it.id !in prior && it.content == context.getString(resource) } }
     }
     private fun inProgress(vm: PanicClear): Boolean = vm.inProgress
@@ -73,8 +82,9 @@ class ComposerOutcomeInstrumentedTest {
 
     @Test fun failedConversationWipeStillClearsConfirmedDraft() {
         val vm = start()
-        // The wipe by location still confirms, so the identity and its store go and the outcome
-        // shows in the new session: the swap is undone on the old store.
+        // The conversation store cannot be erased, but the wipe by location removes its file and
+        // the next launch's wipe confirms, so the outcome is a completion. The identity and its
+        // store go: the swap is undone on the old store.
         val oldStore = store()
         val original = currentRepository()
         val name = "synthetic-composer-failed-store.db"
@@ -90,7 +100,7 @@ class ComposerOutcomeInstrumentedTest {
                 val prior = ids()
                 compose.runOnIdle {
                     check(!inProgress(vm)) { "previous panic wipe has not finished" }
-                    vm.run()
+                    session().panicClear().run()
                 }
                 awaitOutcome(prior, R.string.system_panic_completed)
             }
@@ -98,11 +108,11 @@ class ComposerOutcomeInstrumentedTest {
             useRepository(repository)
             field().performTextInput("SYNTHETIC_FAILED_WIPE")
             confirmation(); val prior = ids(); confirm()
-            awaitOutcome(prior, R.string.system_panic_incomplete)
+            awaitOutcome(prior, R.string.system_panic_completed)
             compose.waitUntil(5_000) { !inProgress(vm) }
             field().assertTextEquals("")
             assertTrue(repository.storeState.value is ConversationStoreState.Error)
-            assertFalse(store().publicMessages.value.any { it.id !in prior && it.content == context.getString(R.string.system_panic_completed) })
+            assertFalse(store().publicMessages.value.any { it.id !in prior && it.content == context.getString(R.string.system_panic_incomplete) })
         }
     }
 
@@ -157,7 +167,7 @@ class ComposerOutcomeInstrumentedTest {
             val delegate = session().sessionMesh().unified
             delegateToRestore = delegate
             val sink = object : MeshService by delegate {
-                override fun sendMessage(content: String, mentions: List<String>, channel: String?) { captured.add(content) }
+                override fun sendMessage(content: String, mentions: List<String>, channel: String?, timestampMs: Long) { captured.add(content) }
             }
             installedSink = sink
             compose.runOnIdle { session().sessionMesh().replace(sink) }

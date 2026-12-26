@@ -145,6 +145,12 @@ class GeohashSession(
             locationChannelManager = locationChannelManagerSource.get()
             scope.launch {
                 locationChannelManager?.selectedChannel?.collect { channel ->
+                    // Every selection lands here, whoever made it. A classic channel is never
+                    // current while a location channel is selected: the screen shows the classic
+                    // one and a send goes to the location one. It stays joined.
+                    if (channel is com.bitchat.android.geohash.ChannelID.Location) {
+                        state.setCurrentChannel(null)
+                    }
                     state.setSelectedLocationChannel(channel)
                     switchLocationChannel(channel)
                 }
@@ -168,8 +174,8 @@ class GeohashSession(
      * it, and what it stored goes with the panic's wipe of the sandbox.
      *
      * Relays stay offline afterwards, and nothing here subscribes again: the identity being wiped
-     * must not be asked for once more. The next identity's start-up reconnects, after the wipe has
-     * confirmed.
+     * must not be asked for once more. The panic ends the process; the next one's start-up
+     * connects again, after its own wipe has confirmed.
      */
     fun panicReleaseRelays() {
         subscriptionManager.unsubscribeAllOwned()
@@ -218,6 +224,7 @@ class GeohashSession(
                 val teleported = locationChannelManager?.teleported?.value
                     ?: state.isTeleported.value
                 val event = createGeohashEvent(content, channel.geohash, identity, nickname, teleported)
+                messageManager.setChannelMessageWireID("geo:${channel.geohash}", tempId, event.id)
                 val relayManager = relayManagerSource.get()
                 relayManager.sendEventToGeohash(
                     event,

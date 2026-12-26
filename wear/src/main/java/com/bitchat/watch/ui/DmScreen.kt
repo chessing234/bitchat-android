@@ -63,12 +63,11 @@ fun DmScreen(
 ) {
     val context = LocalContext.current
     val privateMessages by appStateStore.privateMessages.collectAsState()
-    val messages = privateMessages[peerID]
-        ?: privateMessages.entries.firstOrNull { (id, _) ->
-            com.bitchat.android.services.ContactDirectory.canonicalConversationId(id)
-                .equals(com.bitchat.android.services.ContactDirectory.canonicalConversationId(peerID), ignoreCase = true)
-        }?.value
-        ?: emptyList()
+    // Through the store, which files a favourite's thread under the contact rather than this
+    // peer ID. Read again for every new map, which is also what a favourite change produces.
+    val messages = remember(privateMessages, peerID) {
+        appStateStore.privateThread(privateMessages, peerID)
+    }
     val mesh = meshHolder.peek()
     val myPeerID = mesh?.myPeerID ?: ""
     val palette = LocalBitchatPalette.current
@@ -123,8 +122,9 @@ fun DmScreen(
     }
 
     ChatScaffold(
-        messages = messages,
+        timeline = messages,
         myPeerID = myPeerID,
+        nickname = appStateStore.nickname.collectAsState().value,
         emptyText = if (sessionEstablished) "Encrypted\nSay hi" else "Securing…",
         voice = voice,
         liveVoiceManager = liveVoiceManager,

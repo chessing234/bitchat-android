@@ -1,8 +1,10 @@
 package com.bitchat.android.ui
 
 import com.bitchat.android.favorites.FavoritesPersistenceService
+import com.bitchat.android.groups.GroupIds
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.MessageReactionCodec
 import com.bitchat.android.mesh.PeerFingerprintManager
 import com.bitchat.android.mesh.MeshService
 import com.bitchat.android.services.AppStateStore
@@ -284,13 +286,12 @@ class PrivateChatManager(
             )
             messageManager.addMessage(systemMessage)
 
-            val selected = state.getSelectedPrivateChatPeerValue()
-            val sameConversation = selected == peerID || (
-                selected != null &&
-                    com.bitchat.android.services.ContactDirectory.canonicalConversationId(selected)
-                        .equals(com.bitchat.android.services.ContactDirectory.canonicalConversationId(peerID), ignoreCase = true)
-                )
-            if (sameConversation) {
+            // End the private chat if it is with this peer. The open chat is named by its
+            // conversation ID, which for a known contact is not the mesh peer ID given here.
+            val blockedConversation = contactDirectory.canonicalConversationId(peerID)
+            val openConversation = state.getSelectedPrivateChatPeerValue()
+                ?.let(contactDirectory::canonicalConversationId)
+            if (openConversation.equals(blockedConversation, ignoreCase = true)) {
                 endPrivateChat()
             }
 
@@ -409,6 +410,7 @@ class PrivateChatManager(
                 // Track as unread for read receipt purposes if not focused
                 if (trackUnreadMessages &&
                     !suppressUnread &&
+                    !MessageReactionCodec.isReaction(message) &&
                     state.getSelectedPrivateChatPeerValue() != conversationID
                 ) {
                     val unreadList = unreadReceivedMessages.getOrPut(conversationID) { mutableListOf() }
@@ -464,6 +466,7 @@ class PrivateChatManager(
             senderPeerID != null &&
             trackUnreadMessages &&
             !suppressUnread &&
+            !MessageReactionCodec.isReaction(message) &&
             state.getSelectedPrivateChatPeerValue() != conversationID
         ) {
             val unreadList = unreadReceivedMessages.getOrPut(conversationID) { mutableListOf() }
@@ -485,6 +488,11 @@ class PrivateChatManager(
         meshService: MeshService
     ) {
         val canonicalConversationID = contactDirectory.canonicalConversationId(conversationID)
+        if (GroupIds.isGroup(canonicalConversationID)) {
+            unreadReceivedMessages.remove(canonicalConversationID)
+            messageManager.clearPrivateUnreadMessages(canonicalConversationID)
+            return
+        }
 
         // Collect candidate messages: all incoming messages from this peer in the conversation
         val chats = try { state.getPrivateChatsValue() } catch (_: Exception) { emptyMap<String, List<BitchatMessage>>() }

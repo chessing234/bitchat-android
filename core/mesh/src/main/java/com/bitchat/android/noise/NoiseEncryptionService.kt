@@ -1,14 +1,15 @@
 package com.bitchat.android.noise
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.identity.SecureIdentityStateManager
+import com.bitchat.android.util.toHexString
 import com.bitchat.android.mesh.PeerFingerprintManager
 import com.bitchat.android.noise.southernstorm.protocol.Noise
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.concurrent.ConcurrentHashMap
 import dagger.Lazy
 
 /**
@@ -55,6 +56,8 @@ class NoiseEncryptionService(
     // Callbacks
     var onPeerAuthenticated: ((String, String) -> Unit)? = null // (peerID, fingerprint)
     var onHandshakeRequired: ((String) -> Unit)? = null // peerID needs handshake
+    /** A retry-owning handshake timed out; see [NoiseSessionManager.onHandshakeRecoveryRequired]. */
+    var onHandshakeRecoveryRequired: ((NoiseHandshakeRecoveryRequest) -> Unit)? = null
     
     init {
         // Initialize identity state manager for persistent storage
@@ -75,11 +78,19 @@ class NoiseEncryptionService(
     private fun initializeSessionManager() {
         // Create new session manager with current keys
         val localPeerID = calculateFingerprint(staticIdentityPublicKey).take(16)
-        sessionManager = NoiseSessionManager(staticIdentityPrivateKey, staticIdentityPublicKey, localPeerID)
+        sessionManager = NoiseSessionManager(
+            staticIdentityPrivateKey,
+            staticIdentityPublicKey,
+            localPeerID,
+            clock = SystemClock::elapsedRealtime
+        )
         
         // Set up session callbacks
         sessionManager.onSessionEstablished = { peerID, remoteStaticKey ->
             handleSessionEstablished(peerID, remoteStaticKey)
+        }
+        sessionManager.onHandshakeRecoveryRequired = { request ->
+            onHandshakeRecoveryRequired?.invoke(request)
         }
         
         // Ensure any other callbacks are wired if needed
@@ -141,7 +152,7 @@ class NoiseEncryptionService(
     fun getIdentityFingerprint(): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val hash = digest.digest(staticIdentityPublicKey)
-        return hash.joinToString("") { "%02x".format(it) }
+        return hash.toHexString()
     }
     
     /**
@@ -160,42 +171,42 @@ class NoiseEncryptionService(
         action: () -> Boolean
     ): Boolean = sessionManager.withAuthenticatedSession(peerID, expectedSession, action)
     
-    /**
-     * Clear persistent identity (for panic mode)
-     */
-    fun clearPersistentIdentity(): Boolean {
-        Log.w(TAG, "Panic: clearing persistent identity and rotating in-memory keys")
-        
-        // 1. Clear storage
-        val storageCleared = identityStateManager.clearIdentityData()
-        
-        // 2. Clear all sessions immediately
-        if (::sessionManager.isInitialized) {
-            sessionManager.shutdown()
-        }
-        
-        // 3. Regenerate keys immediately (in-memory rotation)
-        loadOrGenerateKeys()
-        
-        // 4. Re-initialize SessionManager with new keys
-        initializeSessionManager()
-
-        return storageCleared
-    }
-    
     // MARK: - Handshake Management
     
     /**
      * Initiate a Noise handshake with a peer
      * Returns the first handshake message to send
      */
-    fun initiateHandshake(peerID: String, replaceEstablished: Boolean = false): ByteArray? {
+    fun initiateHandshake(
+        peerID: String,
+        replaceEstablished: Boolean = false,
+        retryOnTimeout: Boolean = false
+    ): ByteArray? {
         return try {
-            sessionManager.initiateHandshake(peerID, replaceEstablished)
+            sessionManager.initiateHandshake(peerID, replaceEstablished, retryOnTimeout)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initiate handshake with $peerID: ${e.message}")
             null
         }
+    }
+
+    /**
+     * Revalidate an established session with a fresh handshake; see
+     * [NoiseSessionManager.initiateReconnectHandshake].
+     */
+    @Throws(Exception::class)
+    fun initiateReconnectHandshake(peerID: String): ByteArray? =
+        sessionManager.initiateReconnectHandshake(peerID)
+
+    /** See [NoiseSessionManager.abandonReconnectHandshake]. */
+    fun abandonReconnectHandshake(peerID: String, message1: ByteArray): Boolean =
+        sessionManager.abandonReconnectHandshake(peerID, message1)
+
+    fun prepareHandshakeRecovery(request: NoiseHandshakeRecoveryRequest): ByteArray? =
+        sessionManager.prepareHandshakeRecovery(request)
+
+    fun cancelHandshakeRecovery(request: NoiseHandshakeRecoveryRequest) {
+        sessionManager.cancelHandshakeRecovery(request)
     }
     
     /**
@@ -449,7 +460,7 @@ class NoiseEncryptionService(
     private fun calculateFingerprint(publicKey: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val hash = digest.digest(publicKey)
-        return hash.joinToString("") { "%02x".format(it) }
+        return hash.toHexString()
     }
     
     // MARK: - Packet Signing/Verification

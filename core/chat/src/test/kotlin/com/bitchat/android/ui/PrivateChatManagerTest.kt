@@ -28,9 +28,12 @@ import java.util.Date
 @Config(sdk = [Build.VERSION_CODES.P], manifest = Config.NONE)
 @OptIn(ExperimentalCoroutinesApi::class)
 class PrivateChatManagerTest {
-    private val stores = TestMeshStores(RuntimeEnvironment.getApplication())
+    /** The mesh the identity holds, as the contact directory sees it. */
+    private var liveMesh: MeshService? = null
+    private val stores = TestMeshStores(RuntimeEnvironment.getApplication(), liveMesh = { liveMesh })
     private lateinit var state: ChatState
     private lateinit var manager: PrivateChatManager
+    private val peerFingerprints = PeerFingerprintManager()
 
     @Before
     fun setUp() {
@@ -43,8 +46,54 @@ class PrivateChatManagerTest {
             contactDirectory = stores.contactDirectory,
             appStateStore = stores.appStateStore,
             favorites = Provider { stores.favorites },
-            peerFingerprints = PeerFingerprintManager(),
+            peerFingerprints = peerFingerprints,
         )
+    }
+
+    @Test
+    fun `blocking the peer of the open chat closes it when the chat is open under its contact id`() {
+        val noiseKey = ByteArray(32) { 5 }
+        val meshPeerID = ContactIdentityResolver.peerIdForNoiseKey(noiseKey)
+        val conversationID = ContactIdentityResolver.contactConversationIdForNoiseKey(noiseKey)
+        peerFingerprints.storeFingerprintForPeer(meshPeerID, noiseKey)
+        val meshService = mock<MeshService>()
+        whenever(meshService.getPeerNicknames()).thenReturn(mapOf(meshPeerID to "alice"))
+        whenever(meshService.getPeerInfo(meshPeerID)).thenReturn(
+            PeerInfo(
+                id = meshPeerID,
+                nickname = "alice",
+                isConnected = true,
+                isDirectConnection = true,
+                noisePublicKey = noiseKey,
+                signingPublicKey = null,
+                isVerifiedNickname = false,
+                lastSeen = 0,
+            )
+        )
+        // The directory knows the peer's Noise key from the mesh, as in the running app.
+        stores.contactDirectory.initialize(RuntimeEnvironment.getApplication())
+        liveMesh = meshService
+        state.setSelectedPrivateChatPeer(conversationID)
+
+        assertTrue(manager.blockPeerByNickname("alice", meshService))
+
+        assertEquals(null, state.getSelectedPrivateChatPeerValue())
+    }
+
+    @Test
+    fun `blocking someone else leaves the open chat open`() {
+        val noiseKey = ByteArray(32) { 5 }
+        val otherKey = ByteArray(32) { 6 }
+        val otherPeerID = ContactIdentityResolver.peerIdForNoiseKey(otherKey)
+        val conversationID = ContactIdentityResolver.contactConversationIdForNoiseKey(noiseKey)
+        peerFingerprints.storeFingerprintForPeer(otherPeerID, otherKey)
+        val meshService = mock<MeshService>()
+        whenever(meshService.getPeerNicknames()).thenReturn(mapOf(otherPeerID to "carol"))
+        state.setSelectedPrivateChatPeer(conversationID)
+
+        assertTrue(manager.blockPeerByNickname("carol", meshService))
+
+        assertEquals(conversationID, state.getSelectedPrivateChatPeerValue())
     }
 
     @Test

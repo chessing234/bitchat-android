@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import com.bitchat.android.favorites.FavoritesPersistenceService
+import com.bitchat.android.groups.GroupRuntime
 import com.bitchat.android.mesh.PeerFingerprintManager
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.nostr.GeohashAliasRegistry
@@ -51,6 +52,8 @@ class NostrBackgroundEventProcessor(
     private val nostrIdentity: NostrIdentityBridge,
     private val spamFilter: SpamFilter,
     seenMessageStore: SeenMessageStore,
+    // This identity's private groups, which take their Nostr traffic from here.
+    groups: GroupRuntime,
     processingDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
     signatureVerificationDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : NostrBackgroundEvents {
@@ -110,12 +113,14 @@ class NostrBackgroundEventProcessor(
         geohashConversations = geohashConversations,
         contactDirectory = contactDirectory,
         favorites = identityFavorites,
+        onGroupMessage = groups::onNostrMessage,
+        onGroupState = groups::onNostrState,
     )
 
     // Reload the block lists only when they changed, not on every event. A save through any
     // DataManager bumps the generation; the listener also catches writes that bypass DataManager.
     // This cache lives and dies with this identity's processor, so a panic, which ends the
-    // identity, never carries it over: the next identity's processor loads the wiped lists afresh.
+    // identity and the process, never carries it over: the next launch loads the wiped lists afresh.
     private val prefs = application.applicationContext.getSharedPreferences("bitchat_prefs", Context.MODE_PRIVATE)
     @Volatile private var blockListsDirty = false
     @Volatile private var loadedBlockListGeneration = DataManager.blockListGeneration()

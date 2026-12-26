@@ -1,6 +1,5 @@
 package com.bitchat.android.mesh
 
-import com.bitchat.android.identity.scope.IdentityTeardown
 import com.bitchat.android.model.RoutedPacket
 import com.bitchat.android.protocol.BitchatPacket
 import com.bitchat.android.protocol.MessageType
@@ -8,7 +7,6 @@ import com.bitchat.android.util.AppConstants
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -40,12 +38,12 @@ class FragmentingPacketSenderTest {
     }
 
     @Test
-    fun `oversized packet exceeding receiver fragment cap is rejected with fail event`() = runBlocking {
+    fun `oversized packet exceeding receiver frame ceiling is rejected with fail event`() = runBlocking {
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-        val progress = TransferProgressManager(Dispatchers.IO, IdentityTeardown())
+        val progress = TransferProgressManager(Dispatchers.IO)
         val sender = FragmentingPacketSender(scope, FragmentManager(), "test", progress)
-        // ~256 * 469 bytes fit; 1 MiB clearly exceeds MAX_FRAGMENTS_PER_ID
-        val packet = packetWithPayload(1024 * 1024)
+        // 2 MiB exceeds iOS/Android framed-file ceiling (1,182,156 B)
+        val packet = packetWithPayload(2 * 1024 * 1024)
         var sent = false
 
         val failed = java.util.concurrent.ConcurrentLinkedQueue<String>()
@@ -69,9 +67,29 @@ class FragmentingPacketSenderTest {
     }
 
     @Test
+    fun `1 MiB public file transfer above 256 fragments is accepted and fragmented`() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val sender = FragmentingPacketSender(scope, FragmentManager(), "test", TransferProgressManager(Dispatchers.IO), interFragmentDelayMs = 0L)
+        val packet = packetWithPayload(1024 * 1024)
+        val writes = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val accepted = sender.send(RoutedPacket(packet, transferId = "1mb-fits-test"), "test") {
+            writes.incrementAndGet()
+            true
+        }
+        assertTrue(accepted)
+        withTimeout(10_000) {
+            while (writes.get() <= AppConstants.Fragmentation.MAX_FRAGMENTS_PER_ID) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        assertTrue(writes.get() > AppConstants.Fragmentation.MAX_FRAGMENTS_PER_ID)
+    }
+
+    @Test
     fun `packet within fragment cap is accepted`() = runBlocking {
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-        val sender = FragmentingPacketSender(scope, FragmentManager(), "test", TransferProgressManager(Dispatchers.IO, IdentityTeardown()), interFragmentDelayMs = 0L)
+        val sender = FragmentingPacketSender(scope, FragmentManager(), "test", TransferProgressManager(Dispatchers.IO), interFragmentDelayMs = 0L)
         val packet = packetWithPayload(10_000)
         var writes = 0
 
@@ -86,7 +104,7 @@ class FragmentingPacketSenderTest {
     }
 
     @Test
-    fun `fragment count at cap boundary is not rejected`() {
+    fun `fragment count at private media cap boundary is not rejected`() {
         val manager = FragmentManager()
         val packet = packetWithPayload(AppConstants.Fragmentation.MAX_FRAGMENTS_PER_ID * 400)
         val fragments = manager.createFragments(packet, AppConstants.Fragmentation.MAX_FRAGMENTS_PER_ID)

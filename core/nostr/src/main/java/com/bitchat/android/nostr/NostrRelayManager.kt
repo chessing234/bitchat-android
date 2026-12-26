@@ -85,6 +85,7 @@ class NostrRelayManager internal constructor(
         private const val BACKGROUND_DEAD_RELAY_MIN_ATTEMPTS = 4
         // How long a connection waits for a bootstrapping Tor before it backs off and retries.
         private const val TOR_ROUTE_WAIT_MS = 30_000L
+        private const val PUBLISH_CONFIRMATION_TIMEOUT_MS = 10_000L
         const val OWNER_LEGACY = "legacy"
         const val OWNER_BACKGROUND = "background"
 
@@ -135,6 +136,11 @@ class NostrRelayManager internal constructor(
     private val reconnectJobs = ConcurrentHashMap<String, Job>()
     private val backgroundThrottledRelays = ConcurrentHashMap.newKeySet<String>()
     private val desiredConnected = AtomicBoolean(false)
+
+    // Held by whatever ends or restarts the relay session as a whole: a panic and a route-change
+    // reset. Each runs from start to finish before the other, so a reset never reconnects what a
+    // panic took offline in the middle of it.
+    private val sessionLock = Any()
     private val subscriptions = ConcurrentHashMap<String, Set<String>>() // relay URL -> subscription IDs
     private val messageHandlers = ConcurrentHashMap<String, (NostrEvent) -> Unit>()
     
@@ -170,6 +176,7 @@ class NostrRelayManager internal constructor(
 
     // Bounded per-relay delivery queue for reconnect reliability.
     private val messageQueue = NostrPendingEventQueue(MAX_QUEUED_EVENTS)
+    private val publishConfirmations = NostrPublishConfirmations()
     
     // Coroutine scope for background operations
     private val scope = CoroutineScope(ioDispatcher + SupervisorJob())
@@ -673,6 +680,7 @@ class NostrRelayManager internal constructor(
         sockets.forEach { webSocket ->
             webSocket.close(1000, "Manual disconnect")
         }
+        publishConfirmations.failAll()
 
         // Preserve logical subscriptions for controlled resets, but forget per-socket state.
         subscriptions.clear()
@@ -721,6 +729,34 @@ class NostrRelayManager internal constructor(
         if (!queued) return
     }
     
+    /** Whether a relay that carries direct messages is connected. */
+    val isDirectMessageRelayConnected: Boolean
+        get() = isDirectMessageRelayConnected(relays.value)
+
+    fun isDirectMessageRelayConnected(relays: List<Relay>): Boolean =
+        relays.any { it.isConnected && it.url in DEFAULT_RELAYS }
+
+    /**
+     * Publishes [event] to the connected default relays and reports whether one accepted it.
+     * Unlike [sendEvent], nothing is queued for later. The caller keeps the message and retries.
+     */
+    fun sendEventConfirmed(event: NostrEvent, onResult: (Boolean) -> Unit) {
+        val sockets = relays.value
+            .filter { it.isConnected && it.url in DEFAULT_RELAYS }
+            .mapNotNull { relay -> connections[relay.url]?.let { relay.url to it } }
+        if (sockets.isEmpty()) return onResult(false)
+        publishConfirmations.expect(event.id, sockets.mapTo(HashSet()) { it.first }, onResult)
+        scope.launch {
+            sockets.forEach { (relayUrl, webSocket) ->
+                if (!sendToRelay(event, webSocket, relayUrl)) {
+                    publishConfirmations.onAnswer(event.id, relayUrl, accepted = false)
+                }
+            }
+            delay(PUBLISH_CONFIRMATION_TIMEOUT_MS)
+            publishConfirmations.onTimeout(event.id)
+        }
+    }
+
     /**
      * Subscribe to events matching a filter
      * The subscription will be automatically re-established on reconnection
@@ -905,17 +941,13 @@ class NostrRelayManager internal constructor(
     }
 
     /**
-     * Reset all relay connections
-     * This will automatically restore all subscriptions when reconnected
-     */
-    /**
      * Sends [message] on [webSocket] only if the socket was opened on the current route. One opened
      * on an older route (Tor switched since) is cancelled instead, and the send reports failure as
      * a failed send does; the reset [routeChanges] starts reconnects it on the new route. This is
      * what keeps the route fail-closed while that reset is still on its way.
      */
     private fun sendOnCurrentRoute(webSocket: WebSocket, message: String): Boolean {
-        if (socketRoutes[webSocket] != httpClients.routeGeneration()) {
+        if (!isOnCurrentRoute(webSocket)) {
             Log.w(TAG, "Refused a send on a relay socket of an earlier network route")
             webSocket.cancel()
             return false
@@ -923,19 +955,61 @@ class NostrRelayManager internal constructor(
         return webSocket.send(message)
     }
 
-    fun resetAllConnections() {
-        disconnect()
+    private fun isOnCurrentRoute(webSocket: WebSocket): Boolean =
+        socketRoutes[webSocket] == httpClients.routeGeneration()
 
-        synchronized(relaysList) {
-            relaysList.forEach { relay ->
-                relay.reconnectAttempts = 0
-                relay.nextReconnectTime = null
-                relay.lastError = null
+    /**
+     * Returns false for a socket created on the current route. One created on an earlier route is
+     * cancelled, whether or not it has connected yet, and the call returns true: it must not be
+     * kept, counted as open or listened to. If it was its relay's connection, the relay connects
+     * again on the current route, so the relay is not left waiting for a reset that already ran.
+     */
+    private fun retireIfRouteChanged(
+        relayUrl: String,
+        webSocket: WebSocket,
+        liveLocationToken: Long?
+    ): Boolean {
+        if (isOnCurrentRoute(webSocket)) return false
+        Log.w(TAG, "Dropped a relay socket of an earlier network route")
+        webSocket.cancel()
+        if (connections.remove(relayUrl, webSocket)) {
+            subscriptions.remove(relayUrl)
+            updateRelayStatus(relayUrl, isConnected = false)
+            if (desiredConnected.get()) {
+                val job = scope.launch { connectToRelay(relayUrl, liveLocationToken) }
+                if (liveLocationToken != null) {
+                    liveLocationConnectionJobs.add(job)
+                    job.invokeOnCompletion { liveLocationConnectionJobs.remove(job) }
+                }
             }
         }
+        return true
+    }
 
-        // Read the flag after disconnect, so a panic that cleared it during the reset wins.
-        if (desiredConnected.get()) connect()
+    /**
+     * Closes every relay socket and, if relays were wanted, connects again; the subscriptions are
+     * restored on the new sockets.
+     *
+     * A panic waits for a reset under way and then takes the relays offline; one that ran first
+     * leaves connectivity unwanted, so the reset does not reconnect. The connections the reset
+     * starts run after it returns, and each gives up if relays are no longer wanted or the relay
+     * is no longer one the manager may connect to.
+     */
+    fun resetAllConnections() {
+        synchronized(sessionLock) {
+            disconnect()
+
+            synchronized(relaysList) {
+                relaysList.forEach { relay ->
+                    relay.reconnectAttempts = 0
+                    relay.nextReconnectTime = null
+                    relay.lastError = null
+                }
+            }
+
+            // Read the flag after disconnect, so a panic that cleared it during the reset wins.
+            if (desiredConnected.get()) connect()
+        }
     }
     
     /**
@@ -979,20 +1053,22 @@ class NostrRelayManager internal constructor(
      *
      * It never reconnects, and leaves connectivity undesired, so nothing during the wipe (a route
      * change, a late subscription, a relay request from the ending session) can bring relays back.
-     * The panic's next identity reconnects when its start-up connects, and that start runs only once
-     * the wipe has confirmed; a wipe that cannot confirm restarts the process instead. Upstream's
-     * `reconnect` flag and its withheld retry are therefore not needed here.
+     * The panic ends the process next, and relays come back only when the process after it starts
+     * its identity, which it does once its own wipe has confirmed. Upstream's `reconnect` flag and
+     * its withheld retry are therefore not needed here.
      */
     fun clearAllOnPanic() {
-        try {
-            clearAllSubscriptions()
-            clearDeduplicationCache()
-            pendingGiftWrapIDs.clear()
-            disconnect()
-            forgetSessionRelays()
-            Log.w(TAG, "🚨 Cleared NostrRelayManager subscriptions, cache, and connections for panic mode")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to clear NostrRelayManager on panic: ${e.message}")
+        synchronized(sessionLock) {
+            try {
+                clearAllSubscriptions()
+                clearDeduplicationCache()
+                pendingGiftWrapIDs.clear()
+                disconnect()
+                forgetSessionRelays()
+                Log.w(TAG, "🚨 Cleared NostrRelayManager subscriptions, cache, and connections for panic mode")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to clear NostrRelayManager on panic: ${e.message}")
+            }
         }
     }
 
@@ -1196,6 +1272,10 @@ class NostrRelayManager internal constructor(
                 val existing = connections.putIfAbsent(urlString, webSocket)
                 val routeMoved = httpClients.routeGeneration() != route
                 when {
+                    // Checked once the socket is stored. The route's generation advances before its
+                    // reset runs, so a reset that already ran is seen here, and one still to come
+                    // finds the socket and closes it.
+                    retireIfRouteChanged(urlString, webSocket, currentToken) -> Unit
                     existing != null -> webSocket.close(1000, "Duplicate connection")
                     routeMoved || !desiredConnected.get() || !authorizeRelayConnection(urlString, currentToken).first -> {
                         connections.remove(urlString, webSocket)
@@ -1303,6 +1383,7 @@ class NostrRelayManager internal constructor(
                 }
 
                 is NostrResponse.Ok -> {
+                    publishConfirmations.onAnswer(response.eventId, relayUrl, response.accepted)
                     val wasGiftWrap = pendingGiftWrapIDs.remove(response.eventId)
                     if (!response.accepted) {
                         val level = if (wasGiftWrap) Log.WARN else Log.ERROR
@@ -1332,6 +1413,7 @@ class NostrRelayManager internal constructor(
         // Ignore callbacks from intentionally closed or replaced sockets. They must not remove a
         // newer socket or schedule a reconnect after a controlled disconnect/privacy revocation.
         if (!connections.remove(relayUrl, webSocket)) return
+        publishConfirmations.onRelayGone(relayUrl)
         subscriptions.remove(relayUrl)
         handleCurrentDisconnection(relayUrl, error, liveLocationToken)
     }
@@ -1580,6 +1662,7 @@ class NostrRelayManager internal constructor(
     ) : WebSocketListener() {
         
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (retireIfRouteChanged(relayUrl, webSocket, liveLocationToken)) return
             if (!desiredConnected.get() ||
                 connections[relayUrl] !== webSocket ||
                 !isNetworkActionAllowed(liveLocationToken)
@@ -1612,6 +1695,7 @@ class NostrRelayManager internal constructor(
         
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (connections[relayUrl] !== webSocket) return
+            if (retireIfRouteChanged(relayUrl, webSocket, liveLocationToken)) return
             handleMessage(text, relayUrl)
         }
         

@@ -7,15 +7,18 @@ import com.bitchat.android.services.AppStateStore
 import android.content.Context
 import android.util.Log
 import com.bitchat.android.di.ChatSessionScope
+import com.bitchat.android.core.chat.R
 import com.bitchat.android.di.ChatSessionTeardown
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.identity.SecureIdentityStateManager
 import com.bitchat.android.mesh.MeshService
 import com.bitchat.android.mesh.PowerManager
 import com.bitchat.android.noise.NoiseSession
+import com.bitchat.android.panic.PanicOutcome
 import com.bitchat.android.nostr.NostrTransport
 import com.bitchat.android.services.ContactDirectory
 import com.bitchat.android.services.MessageRouter
+import com.bitchat.android.services.MessageRouterHolder
 import com.bitchat.android.services.SeenMessageStore
 import com.bitchat.android.ui.debug.DebugSettingsManager
 import com.bitchat.android.util.hexEncodedString
@@ -54,6 +57,8 @@ class ChatSessionStartup @Inject constructor(
     private val seenMessageStoreProvider: Provider<SeenMessageStore>,
     private val nostrTransportProvider: Provider<NostrTransport>,
     @SessionRouter private val messageRouterProvider: Provider<MessageRouter>,
+    // The identity's holder, for stopping: its peek builds no router and touches no mesh.
+    private val messageRouterHolder: MessageRouterHolder,
     private val debugSettingsManager: DebugSettingsManager,
     private val state: ChatState,
     private val dataManager: DataManager,
@@ -71,6 +76,7 @@ class ChatSessionStartup @Inject constructor(
     private val transferProgress: TransferProgressManager,
     private val favorites: FavoritesPersistenceService,
     private val powerManager: PowerManager,
+    private val panicOutcome: PanicOutcome,
 ) {
 
     private companion object {
@@ -84,6 +90,9 @@ class ChatSessionStartup @Inject constructor(
     private val nostrTransport: NostrTransport get() = nostrTransportProvider.get()
 
     private var started = false
+
+    /** The hook this session set on the identity's router, so [stop] takes back only its own. */
+    private var expiryHook: ((String) -> Unit)? = null
 
     /**
      * Starts this session once; later calls, from a recreated ViewModel, do nothing. A session that
@@ -99,21 +108,24 @@ class ChatSessionStartup @Inject constructor(
         conversationDirectory.observePresenceWithDisconnectGrace()
         // Note: Mesh service delegate is now set by MainActivity
         loadAndInitialize()
-        contactDirectory.initialize(context) { mesh }
+        contactDirectory.initialize(context)
         appStateStore.canonicalizePrivateChats()
         conversationDirectory.observeDisplayNames()
         // Application startup performs the initial restore. Repeat it for every new UI owner
         // because a quick reopen can reuse a process whose in-memory state was cleared during
         // controlled shutdown.
         appStateStore.reloadConversationPersistence(context)
+        announcePanicOutcome()
         // Mark queued private messages as failed when the router gives up on them
         try {
-            messageRouterProvider.get().onMessageExpired = { messageID ->
+            val hook: (String) -> Unit = { messageID ->
                 messageManager.updateMessageDeliveryStatus(
                     messageID,
                     com.bitchat.android.model.DeliveryStatus.Failed("Message expired before delivery")
                 )
             }
+            messageRouterProvider.get().onMessageExpired = hook
+            expiryHook = hook
         } catch (_: Exception) { }
         // Hydrate UI state from AppStateStore to survive Activity recreation
         scope.launch {
@@ -177,14 +189,36 @@ class ChatSessionStartup @Inject constructor(
         teardown.register("ChatSessionStartup", ::stop)
     }
 
-    /** Every step runs, so a failing one leaves no listener or subscription behind. */
+    /**
+     * Says how a panic ended, in the first session after it. In a duress scenario "did it work?"
+     * must not be a guess: the natural response to uncertainty is to trigger the wipe again. So
+     * success is announced only when the process that followed the panic confirmed its wipe.
+     */
+    private fun announcePanicOutcome() {
+        val confirmed = try {
+            panicOutcome.take()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not read the panic's outcome: ${e.javaClass.simpleName}")
+            false
+        } ?: return
+        val text = if (confirmed) R.string.system_panic_completed else R.string.system_panic_incomplete
+        messageManager.addSystemMessage(context.getString(text))
+    }
+
+    /**
+     * Every step runs, so a failing one leaves no listener or subscription behind.
+     *
+     * The router and the store belong to the identity, which outlives this session, and the next
+     * session can have started before this one stops (a new Activity is running before the old
+     * one is destroyed). So what the session left on them is taken back only while it is still
+     * this session's: a hook or a selection the next session has put there stays.
+     */
     private fun stop() {
         listOf(
             conversationDirectory::stopFavoriteTracking,
             geohashSession::shutdownUiSubscriptions,
-            { appStateStore.setSelectedPrivateChatPeer(null) },
-            { contactDirectory.initialize(context) { null } },
-            { messageRouterProvider.get().onMessageExpired = null },
+            ::releaseSelectedPrivateChat,
+            ::releaseExpiryHook,
         ).forEach { step ->
             try {
                 step()
@@ -192,6 +226,24 @@ class ChatSessionStartup @Inject constructor(
                 Log.e(TAG, "A stop step failed: ${e.javaClass.simpleName}")
             }
         }
+    }
+
+    /** The open chat this session reported to the store, unless another session has reported its own since. */
+    private fun releaseSelectedPrivateChat() {
+        if (appStateStore.selectedPrivateChatPeer.value == state.getSelectedPrivateChatPeerValue()) {
+            appStateStore.setSelectedPrivateChatPeer(null)
+        }
+    }
+
+    /**
+     * The router keeps nothing of this session once it stops. The router is peeked, never
+     * resolved: resolving attaches it to the identity's mesh, which would build a mesh for an
+     * identity that is ending, or restart the outbox after the foreground service stopped it.
+     */
+    private fun releaseExpiryHook() {
+        val hook = expiryHook ?: return
+        expiryHook = null
+        messageRouterHolder.peek()?.clearOnMessageExpired(hook)
     }
 
     private fun loadAndInitialize() {

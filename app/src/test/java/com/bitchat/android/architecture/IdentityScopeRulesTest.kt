@@ -36,8 +36,9 @@ class IdentityScopeRulesTest {
     /** Singletons that are process-wide on purpose, with the reason. */
     private val processWide: Map<String, String> = mapOf(
         "IdentityHolder" to "owns the identity component, so it outlives every identity",
-        "AppIdentityStartup" to "starts each identity through Providers and keeps none of its objects",
+        "AppIdentityStartup" to "starts the identity through Providers and keeps none of its objects",
         "PanicRunner" to "the scope a panic runs on, which must outlive the session and identity it ends; holds no identity data",
+        "PanicMarker" to "one file and one flag saying a wipe is pending, shared so the identity holder sees what the panic set; holds no identity data",
         "ArtiTorManager" to "network route only; holds no identity data",
         "OkHttpProvider" to "network route only; holds no identity data",
         "TorPreferenceManager" to "network route only; holds no identity data",
@@ -76,7 +77,7 @@ class IdentityScopeRulesTest {
         "ChatSessionHolder" to "owns the session component, so it outlives every session",
         "PanicClear" to "ends the session it clears from outside it, and takes each session object through a Provider",
         "AppNavigator" to "the back stack: UI state of the Activity, holding routes and no session object",
-        "GenerationViewModelStoreOwner" to "must outlive a session to discard its ViewModels at the next one; holds them only until then",
+        "ScreenViewModelStoreOwner" to "the screens' ViewModels, retained with the back stack and cleared with the retained lifecycle; holds no session object itself",
         "AppStartupGate" to "startup phase across configuration changes; decides whether a session is reachable at all",
         "BluetoothSkipSession" to "a startup choice for this launch; holds no identity data",
         "CoroutineScope" to "AppStartupGate's own scope, with the gate's lifetime; runs no session work",
@@ -90,12 +91,14 @@ class IdentityScopeRulesTest {
         "SecureIdentityStateManager.Companion" to "process: the epoch a panic advances before its wipe, so no manager built earlier writes into the wiped storage; the storage every manager shares, which the sandbox wipe drops",
         "DataManager.Companion" to "process: a counter of block-list changes, no list or key in it",
         "NostrCrypto" to "process: BIP-340 tag hashes of constant tag names",
+        "EmojiCatalog.Companion" to "process: the bundled emoji list parsed for the current locale; no user data",
         "NotificationManager.Companion" to "identity: registry of live managers; chat-session lifetime",
         "ChatUiModeManager" to "process: display preference flow",
         "ThemePreferenceManager" to "process: display preference flow",
         "LandData" to "process: decoded static globe geometry cache",
         "ReadinessOverride" to "process: debug-only readiness override",
         "SandboxWipeObserver" to "process: debug-only test hook",
+        "ProcessRestartObserver" to "process: debug-only test hook",
         "DebugSandboxWipeHooks" to "process: debug-only test hook",
         "TestHookDriver" to "process: debug-only test hook",
         "WearTestHookDriver" to "process: debug-only test hook",
@@ -106,7 +109,8 @@ class IdentityScopeRulesTest {
      * gate listener yet take nothing that ends with them, with the reason a cleanup is not needed.
      */
     private val teardownExempt: Map<String, String> = mapOf(
-        "WearMeshService" to "the watch's identity never ends: its holder never calls replace(), so nothing runs a cleanup",
+        "WearMeshService" to "the watch's identity never ends: it has no panic, so nothing runs a cleanup",
+        "TransferProgressManager" to "its scope only passes progress events on in memory: nothing it does reaches the disk, the network or the system, and the panic ends the process",
     )
 
     // ---- Tests against the real sources -----------------------------------------------------
@@ -193,8 +197,8 @@ class IdentityScopeRulesTest {
     }
 
     @Test
-    fun onlyAPanicEndsAnIdentityOrASession() {
-        val offenders = replaceViolations(realModel())
+    fun onlyAPanicEndsAnIdentity() {
+        val offenders = endViolations(realModel())
         assertTrue(offenders.joinToString("\n"), offenders.isEmpty())
     }
 
@@ -207,20 +211,25 @@ class IdentityScopeRulesTest {
     // ---- Each rule, proven against synthetic source -----------------------------------------
 
     @Test
-    fun theReplaceRuleSeesACallAnywhereButPanicClear() {
+    fun theEndRuleSeesACallAnywhereButPanicClear() {
         val model = Model(
             listOf(
-                Src("core/chat/src/main/java/x/PanicClear.kt", "class PanicClear { fun f() { identityHolder.replace { true }; sessionHolder.replace() } }"),
-                Src("app/src/main/java/x/Stray.kt", "class Stray { fun f() { holder.replace { true } } }"),
-                Src("app/src/main/java/x/Wrapped.kt", "class Wrapped { fun f() { holder\n  .replace { true } } }"),
-                Src("app/src/debug/java/x/Hook.kt", "class Hook { fun f() = holder.replace { true } }"),
-                Src("app/src/main/java/x/Text.kt", "class Text { fun f() = name.replace(\"a\", \"b\") }"),
-                Src("app/src/main/java/x/Mesh.kt", "class Mesh { fun f() = mesh.replace(other) }"),
-                Src("core/mesh/src/main/java/x/IdentityHolder.kt", "class IdentityHolder { fun replace(wipe: () -> Boolean): Replaced = TODO() }"),
+                Src("core/chat/src/main/java/x/PanicClear.kt", "class PanicClear { fun f() { identityHolder.end { wipe() } } }"),
+                Src("app/src/main/java/x/Stray.kt", "class Stray { fun f() { holder.end { wipe() } } }"),
+                Src("app/src/main/java/x/Wrapped.kt", "class Wrapped { fun f() { holder\n  .end { } } }"),
+                Src("app/src/debug/java/x/Hook.kt", "class Hook { fun f() = holder.end { } }"),
+                Src("app/src/main/java/x/Reference.kt", "class Reference { fun f() = holder.end(::wipe) }"),
+                Src("app/src/main/java/x/Argument.kt", "class Argument { fun f() = holder.end({ wipe() }) }"),
+                Src("app/src/main/java/x/Session.kt", "class Session { fun f() = sessionHolder.end() }"),
+                Src("app/src/main/java/x/Range.kt", "class Range { fun f() = range.end.toString() + matcher.end() + ender.end(old) }"),
+                Src("core/mesh/src/main/java/x/IdentityHolder.kt", "class IdentityHolder { fun end(wipe: () -> Unit): List<String> = TODO() }"),
             ),
         )
-        val found = replaceViolations(model)
-        assertEquals(listOf("Hook.kt", "Stray.kt", "Wrapped.kt"), found.map { it.substringBefore(" ").substringAfterLast("/") }.sorted())
+        val found = endViolations(model)
+        assertEquals(
+            listOf("Argument.kt", "Hook.kt", "Reference.kt", "Session.kt", "Stray.kt", "Wrapped.kt"),
+            found.map { it.substringBefore(" ").substringAfterLast("/") }.sorted(),
+        )
     }
 
     private val identityCache = """
@@ -712,11 +721,17 @@ class IdentityScopeRulesTest {
         } + exempt.filterValues { it.isBlank() }.keys.map { "'$it' is in TEARDOWN_EXEMPT without a reason." }
     }
 
-    /** `replace()` on the session holder and `replace { ... }` on the identity holder: nothing else has either. */
-    private fun replaceViolations(model: Model): List<String> =
+    private val endCall = Regex("""\.\s*end\s*(\{|\(\s*(\{|::))|[Ss]essionHolder\s*\.\s*end\s*\(""")
+
+    /**
+     * Ending the identity or the chat session: nothing but the panic does it. The identity's `end`
+     * takes the wipe, as a trailing lambda, a lambda argument or a function reference; the
+     * session's takes nothing, so it is told from any other `end()` by its receiver's name.
+     */
+    private fun endViolations(model: Model): List<String> =
         model.sources.filterNot { it.path.endsWith("/PanicClear.kt") }.mapNotNull { src ->
-            if (Regex("""\.\s*replace\s*(\(\s*\)|\{|\(\s*\{)""").containsMatchIn(src.code)) {
-                "${src.path} calls replace on a holder. Only PanicClear ends an identity or a session."
+            if (endCall.containsMatchIn(src.code)) {
+                "${src.path} ends an identity or a chat session. Only PanicClear does."
             } else {
                 null
             }

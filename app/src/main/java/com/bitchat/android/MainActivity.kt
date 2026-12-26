@@ -18,7 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.Lifecycle
-import com.bitchat.android.di.AppIdentityStartup
 import com.bitchat.android.di.CurrentSession
 import com.bitchat.android.identity.scope.CurrentIdentity
 import com.bitchat.android.identity.scope.IdentityHolder
@@ -48,7 +47,7 @@ import com.bitchat.android.navigation.AppNavigator
 import com.bitchat.android.navigation.BitchatNavDisplay
 import com.bitchat.android.navigation.ChatRoute
 import com.bitchat.android.navigation.EntryProviderInstaller
-import com.bitchat.android.navigation.GenerationViewModelStoreOwner
+import com.bitchat.android.navigation.ScreenViewModelStoreOwner
 import com.bitchat.android.navigation.MeshPeerListRoute
 import com.bitchat.android.navigation.SheetSceneStrategy
 import com.bitchat.android.navigation.VerificationRoute
@@ -59,8 +58,6 @@ import com.bitchat.android.services.VerificationService
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import javax.inject.Provider
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -75,9 +72,9 @@ class MainActivity : OrientationAwareActivity() {
     @Inject
     lateinit var navigator: AppNavigator
 
-    // The screens' ViewModels, retained with the back stack. A new chat session discards them.
+    // The screens' ViewModels, retained with the back stack.
     @Inject
-    lateinit var screenViewModels: GenerationViewModelStoreOwner
+    lateinit var screenViewModels: ScreenViewModelStoreOwner
 
     // Bluetooth, location services, battery optimization, permissions and the
     // stored onboarding choices, read in one place.
@@ -90,7 +87,8 @@ class MainActivity : OrientationAwareActivity() {
 
     // Whether the current intent has been handed to the notification and verify
     // handlers, so a later init does not open it a second time (F1). Saved with
-    // the instance state: a recreated Activity gets the same intent back.
+    // the instance state: a recreated Activity gets the same intent back. What a
+    // new Activity starts with is decided by launchIntentAlreadyHandled.
     private var intentHandled = false
 
     // Providers, asked when used, so the Activity keeps no other identity object.
@@ -145,9 +143,6 @@ class MainActivity : OrientationAwareActivity() {
     @Inject
     lateinit var identityHolder: IdentityHolder
 
-    // Says when a new identity has started, which is when the Activity moves over to it.
-    @Inject
-    lateinit var identityStartup: AppIdentityStartup
 
     // The Activity starts the session, unwinds the chat screen's overlays on Back,
     // and routes notification taps into it, so none of that waits for the chat
@@ -195,11 +190,18 @@ class MainActivity : OrientationAwareActivity() {
         // State saved before a panic may name the ended identity. After any panic the next Activity
         // starts without saved state, once: no save can be shown to be the new identity's, since the
         // screens move to it in composition, after the session has.
-        val screensStale = StartupWipe.takeStaleSavedScreens(this)
-        val restored = savedInstanceState.takeUnless { screensStale }
+        val savedScreensStale = StartupWipe.takeStaleSavedScreens(this)
+        val restored = savedInstanceState.takeUnless { savedScreensStale }
         super.onCreate(restored)
-        // A stale bundle also means the launch intent belongs to the wiped identity.
-        intentHandled = screensStale || (restored?.getBoolean(STATE_INTENT_HANDLED) ?: false)
+        // Decided from the state the system handed over, not from what is kept of it: the intent
+        // that comes back with discarded state is as old as that state. A stale bundle also means
+        // the launch intent belongs to the wiped identity.
+        intentHandled = launchIntentAlreadyHandled(
+            hasSavedState = savedInstanceState != null,
+            savedScreensStale = savedScreensStale,
+            savedHandled = savedInstanceState?.getBoolean(STATE_INTENT_HANDLED) ?: false,
+            launchedFromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0,
+        )
         foregroundServiceStart = ForegroundServiceStartRetry(lifecycle) {
             com.bitchat.android.service.MeshForegroundService.start(applicationContext)
         }
@@ -233,15 +235,19 @@ class MainActivity : OrientationAwareActivity() {
             return
         }
 
-        shutdownCoordinator.cancelPendingShutdown()
-        
+        // A quit that is tearing the process down is not undone. It ends by starting the app
+        // again, and this Activity starts nothing on the process that is ending.
+        if (shutdownCoordinator.reopenAfterShutdown()) {
+            finish()
+            return
+        }
+
         // Enable edge-to-edge display for modern Android look
         enableEdgeToEdge()
 
         // Start the foreground service when allowed, then get mesh instances from the holder.
         startMeshForegroundServiceBestEffort()
         meshDelegateBinding = IdentityMeshBinding(
-            generation = { identityStartup.startedGeneration.value },
             mesh = { meshServiceHolder.get().getUnifiedOrCreate(applicationContext) },
             delegate = { chatMeshDelegate.get() },
         )
@@ -250,11 +256,7 @@ class MainActivity : OrientationAwareActivity() {
 
         setContent {
             BitchatTheme {
-                // What the composition reads from the identity is read again for each new one.
-                val identityGeneration by identityStartup.startedGeneration.collectAsState()
-                key(identityGeneration) {
-                    AppForegroundEffect(nearbyNotesController.get(), liveVoiceManager.get())
-                }
+                AppForegroundEffect(nearbyNotesController.get(), liveVoiceManager.get())
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     containerColor = MaterialTheme.colorScheme.background
@@ -287,9 +289,7 @@ class MainActivity : OrientationAwareActivity() {
                     // The chat stack set aside while onboarding covers it, as when
                     // Bluetooth or a permission is turned off mid-session. Saved, so
                     // a process death during onboarding does not lose it either.
-                    // A new session forgets it, since it names the old session's screens.
                     var stackUnderOnboarding by rememberSaveable(
-                        screenViewModels.generation,
                         saver = Saver(
                             save = { encodeToSavedState(stackSerializer, ArrayList(it.value)) },
                             restore = { mutableStateOf(decodeFromSavedState(stackSerializer, it)) }
@@ -358,22 +358,17 @@ class MainActivity : OrientationAwareActivity() {
                     // Started on the first composition, where the Activity first
                     // reached the chat ViewModel before, and ahead of any
                     // notification intent that selects a channel. Idempotent.
-                    // Keyed on the identity ending too: a session held back while a panic wipes it
-                    // gives way to a live one here when the panic keeps that identity.
-                    val identityEnding by identityHolder.ending.collectAsState()
-                    key(identityGeneration, screenViewModels.generation, identityEnding) {
-                        chatSessionStartup.get().start()
-                        val pendingBackAction by chatBackUnwinder.get().pendingBackAction.collectAsState()
-                        BackHandler(
-                            enabled = navigator.backStack.lastOrNull() == ChatRoute &&
-                                pendingBackAction != BackAction.None
-                        ) {
-                            // enabled trails the state by a dispatch and a recomposition, so a
-                            // second quick press can arrive with nothing left to unwind. Forward
-                            // it rather than swallowing it: pop a route if there is one, and
-                            // otherwise leave, which is what the press would have done anyway.
-                            if (!chatBackUnwinder.get().handle() && !navigator.goBack()) finish()
-                        }
+                    chatSessionStartup.get().start()
+                    val pendingBackAction by chatBackUnwinder.get().pendingBackAction.collectAsState()
+                    BackHandler(
+                        enabled = navigator.backStack.lastOrNull() == ChatRoute &&
+                            pendingBackAction != BackAction.None
+                    ) {
+                        // enabled trails the state by a dispatch and a recomposition, so a
+                        // second quick press can arrive with nothing left to unwind. Forward
+                        // it rather than swallowing it: pop a route if there is one, and
+                        // otherwise leave, which is what the press would have done anyway.
+                        if (!chatBackUnwinder.get().handle() && !navigator.goBack()) finish()
                     }
                 }
             }
@@ -412,46 +407,23 @@ class MainActivity : OrientationAwareActivity() {
             }
         }
 
-        // Keep the unified mesh delegate attached when Wi-Fi Aware starts after the UI, watching
-        // the current identity's controller. While resumed, the only emission here is a new
-        // identity having started: the UI is up, so it moves to that identity's mesh at once. This
+        // Keep the unified mesh delegate attached when Wi-Fi Aware starts after the UI. This
         // collector starts below RESUMED, where onResume does the attaching.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                identityStartup.startedGeneration.collectLatest {
-                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) attachIfThePhaseAllows()
-                    wifiAwareController.get().running.collect { running ->
-                        if (running && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                            meshDelegateBinding?.attach()
-                        }
+                wifiAwareController.get().running.collect { running ->
+                    if (running && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        meshDelegateBinding?.attach()
                     }
                 }
             }
         }
         
-        // Posted rather than immediate: a session is often first read during composition or under
-        // the holder's lock, and neither is a place to change the back stack or clear ViewModels.
-        // Not bound to a lifecycle state, so the stack and the store move even while stopped. Composition
-        // pauses at ON_STOP, so a ViewModel on an on-screen entry is released when the Activity restarts.
-        lifecycleScope.launch(Dispatchers.Main) {
-            chatSessionHolder.generation.collect(::followSession)
-        }
-
         // Decides between onboarding and init, only from the initial CHECKING
         // state, so a configuration change does not restart it
         startupGate.start()
     }
     
-    // Closes what was open and discards the screens' ViewModels, so the next ones are built against
-    // the new session. Compared rather than assumed new, since a recreated Activity reads the
-    // generation again, and one that moved while no Activity was collecting is caught here.
-    // Onboarding covering the chat stays up: popTo leaves a stack without chat alone.
-    private fun followSession(generation: Int) {
-        if (generation <= screenViewModels.generation) return
-        navigator.popTo(ChatRoute)
-        while (screenViewModels.generation < generation) screenViewModels.advance()
-    }
-
     // Reattaches the session's mesh delegate. Also while starting up: the INITIALIZING branch
     // attached it once, on entry.
     private fun attachIfThePhaseAllows() {
@@ -483,8 +455,11 @@ class MainActivity : OrientationAwareActivity() {
             return
         }
 
-        shutdownCoordinator.cancelPendingShutdown()
-        
+        if (shutdownCoordinator.reopenAfterShutdown()) {
+            finish()
+            return
+        }
+
         // Handle notification intents when app is already running
         if (startupGate.phase.value == AppPhase.READY) {
             handleIntentOnce(intent)

@@ -18,7 +18,6 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.bitchat.android.MainActivity
 import com.bitchat.android.R
 import com.bitchat.android.identity.scope.CurrentIdentity
-import com.bitchat.android.identity.scope.IdentityHolder
 import com.bitchat.android.mesh.BluetoothMeshService
 import com.bitchat.android.services.AppStateStore
 import com.bitchat.android.services.MessageRouterHolder
@@ -34,7 +33,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -46,9 +44,6 @@ class MeshForegroundService : Service() {
 
     @Inject
     lateinit var meshServicePreferences: MeshServicePreferences
-
-    @Inject
-    lateinit var identityHolder: IdentityHolder
 
     // Providers, asked when used, so the service keeps nothing of the identity's.
     @Inject
@@ -193,32 +188,31 @@ class MeshForegroundService : Service() {
     private fun ensureUpdateJob() {
         if (updateJob?.isActive == true) return
         updateJob = scope.launch {
-            identityHolder.generation.collectLatest {
-                appStateStore.get().peers
-                    .map { peers -> peers.distinct().size }
-                    .distinctUntilChanged()
-                    .collect { peerCount ->
-                        peerAvailabilityNotifier.onPeerCountChanged(
-                            peerCount = peerCount,
-                            isAppInBackground = !ProcessLifecycleOwner.get()
-                                .lifecycle
-                                .currentState
-                                .isAtLeast(Lifecycle.State.STARTED)
-                        )
-                        if (isInForeground) updateNotification(force = false)
-                    }
-            }
+            appStateStore.get().peers
+                .map { peers -> peers.distinct().size }
+                .distinctUntilChanged()
+                .collect { peerCount ->
+                    peerAvailabilityNotifier.onPeerCountChanged(
+                        peerCount = peerCount,
+                        isAppInBackground = !ProcessLifecycleOwner.get()
+                            .lifecycle
+                            .currentState
+                            .isAtLeast(Lifecycle.State.STARTED)
+                    )
+                    if (isInForeground) updateNotification(force = false)
+                }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (isShuttingDown && intent?.action == ACTION_START) {
-            shutdownCoordinator.cancelPendingShutdown()
-            isShuttingDown = false
-            ensureUpdateJob()
-        }
-        if (isShuttingDown && intent?.action != ACTION_QUIT) {
+        if (isShuttingDown) {
+            // Nothing starts on a process a quit is tearing down. A start means the app is wanted
+            // again, so the quit ends by starting it in a new process.
+            if (intent?.action == ACTION_START) shutdownCoordinator.reopenAfterShutdown()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_START) {
+            ensureUpdateJob()
         }
         when (intent?.action) {
             ACTION_STOP -> {
@@ -384,7 +378,7 @@ class MeshForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(content)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

@@ -60,8 +60,8 @@ class SecureIdentityStateManager {
         /**
          * Stops every manager built before this call from writing to its storage again, without
          * touching storage. A panic calls it before it wipes the sandbox, so a write still queued
-         * on an old identity's manager cannot put that identity's state back into the storage the
-         * next identity starts on. [clearIdentityData] fences the same way.
+         * on the ended identity's manager cannot put that identity's state back into the wiped
+         * storage.
          */
         fun fenceEarlierInstances() {
             synchronized(privateMediaPinsLock) { privateMediaPinsEpoch += 1 }
@@ -70,21 +70,35 @@ class SecureIdentityStateManager {
         /**
          * Runs [block] with every other thread kept out of the identity's storage: a manager being
          * built elsewhere waits until [block] returns, and a write from elsewhere is refused. The
-         * panic runs the end of the identity, the wipe and the build of the next identity inside
-         * it, so work of the ended identity still finishing on another thread can neither write
-         * into the wipe nor build encrypted storage over a key the wipe is deleting.
+         * panic runs the end of the identity and the wipe inside it, so work of the ended identity
+         * still finishing on another thread can neither write into the wipe nor build encrypted
+         * storage over a key the wipe is deleting. What such work builds once [block] has returned
+         * is removed by the wipe the next process runs before it reads storage.
          *
          * Every manager built before the lock is taken is fenced inside it, so one that finished
          * building just before the panic took the lock never writes again either.
          *
          * Nothing [block] runs may wait on work that builds a manager on another thread: that build
          * waits on this lock, so the two would wait on each other. The panic's identity teardown
-         * runs in here, `ConversationRepository`'s blocking close included.
+         * runs in here, `ConversationRepository`'s blocking close included. A lock that teardown
+         * takes must therefore never be held around a build; see [outsideAnyWipe].
          */
         fun <T> excludingOtherThreads(block: () -> T): T = storageLock.write {
             fenceEarlierInstances()
             block()
         }
+
+        /**
+         * Runs [block] with a panic's wipe kept out until it returns: a wipe on another thread
+         * starts only after [block], and [block] starts only after a wipe already running.
+         *
+         * For a caller that builds a manager, or anything that opens the identity's storage, while
+         * holding a lock the identity's teardown also takes. It takes that lock inside [block], so
+         * it holds this one first, the order [excludingOtherThreads] takes them in. Taken the other
+         * way round, the build waits here for the wipe while the wipe's teardown waits for the
+         * caller's lock, and neither ends.
+         */
+        fun <T> outsideAnyWipe(block: () -> T): T = storageLock.read(block)
 
         private val sha256ThreadLocal = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
 
@@ -666,33 +680,6 @@ class SecureIdentityStateManager {
             } catch (e: Exception) {
                 appendLine("Key validation failed: ${e.message}")
             }
-        }
-    }
-    
-    // MARK: - Emergency Clear
-    
-    /**
-     * Clear all identity data (for panic mode)
-     */
-    @SuppressLint("UseKtx")
-    /** Returns true only when the wipe was committed to disk. */
-    fun clearIdentityData(): Boolean {
-        try {
-            val committed = synchronized(privateMediaPinsLock) {
-                privateMediaPinsEpoch += 1
-                privateMediaPinsEpochAtCreation = privateMediaPinsEpoch
-                invalidateAllCachedSetsLocked()
-                prefs.edit().clear().commit()
-            }
-            if (!committed) {
-                Log.e(TAG, "Identity preference wipe could not be committed")
-                return false
-            }
-            Log.w(TAG, "All identity data cleared")
-            return true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to clear identity data: ${e.message}")
-            return false
         }
     }
     

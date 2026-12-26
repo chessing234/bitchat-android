@@ -1,13 +1,16 @@
 package com.bitchat.android.navigation
 
-import android.os.Process
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import android.content.Context
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import com.bitchat.android.ui.PanicClear
+import java.io.File
 import com.bitchat.android.MainActivity
 import com.bitchat.android.R
 import com.bitchat.android.di.ChatIdentityEntryPoint
@@ -15,6 +18,7 @@ import com.bitchat.android.di.ChatSessionLifetimeEntryPoint
 import com.bitchat.android.identity.scope.IdentityLifetimeEntryPoint
 import com.bitchat.android.identity.scope.entryPoint
 import com.bitchat.android.mesh.MeshService
+import com.bitchat.android.panic.PanicRestart
 import com.bitchat.android.testhook.ChatSessionTestAccess
 import com.bitchat.android.testhook.MeshTestAccess
 import com.bitchat.android.testhook.TestHookDependencies
@@ -26,15 +30,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * A panic ends the identity and the session and builds new ones, with the app running throughout.
+ * A panic ends the identity and the session, builds no new ones and asks for a restart. The
+ * launch that follows starts on a new identity. The restart itself is stood in for
+ * ([PanicRestart]); nothing after it is read from the Activity the panic ran under.
  *
  * Wipes the app's data, which the clean emulator is for.
  */
@@ -52,128 +59,151 @@ class PanicClearSessionTest {
         fun completeOnboarding() = OnboardedApp.prepare()
     }
 
-    private fun graph() = MeshTestAccess.of(rule.activity.applicationContext)
+    private val app: Context get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+
+    private fun graph() = MeshTestAccess.of(app)
 
     private fun session() = ChatSessionTestAccess.of(rule.activity)
 
-    private fun panicAndAwaitTheNewIdentity() {
-        val holder = graph().identityHolder()
-        val before = holder.generation.value
-        rule.runOnUiThread { session().panicClear().run() }
-        rule.waitUntil(timeoutMillis = 15_000) {
-            holder.generation.value == before + 1 && !session().panicClear().inProgress
+    private val restart = PanicRestart()
+
+    @Before
+    fun setUp() = restart.install()
+
+    @After
+    fun tearDown() = restart.uninstall()
+
+    /** Runs a panic up to the restart it asks for. The Activity it ran under is finished by then. */
+    private fun panicToTheRestart(panic: PanicClear) {
+        val before = restart.requests
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { panic.run() }
+        restart.await()
+        assertEquals("one restart for one panic", before + 1, restart.requests)
+    }
+
+    private fun panicClear(): PanicClear {
+        lateinit var panic: PanicClear
+        rule.runOnUiThread { panic = session().panicClear() }
+        return panic
+    }
+
+    private fun <T> ActivityScenario<MainActivity>.read(block: (MainActivity) -> T): T {
+        var result: Result<T>? = null
+        onActivity { result = runCatching { block(it) } }
+        return result!!.getOrThrow()
+    }
+
+    @Test
+    fun aPanicEndsTheIdentityAndTheSessionAndBuildsNoneBeforeTheRestart() {
+        rule.awaitChat()
+        val graph = graph()
+        val store = graph.appStateStore()
+        val mesh = sessionMesh()
+        val identityScope = graph.identityHolder().entryPoint<IdentityLifetimeEntryPoint>().scope()
+        val sessionScope = sessionHolder().entryPoint<ChatSessionLifetimeEntryPoint>().scope()
+        val completed = app.getString(R.string.system_panic_completed)
+        var identityScopeActive = true
+        var sessionScopeActive = true
+        var delegateAtRestart: Any? = "unread"
+        var admitted = true
+        restart.atRestart = {
+            identityScopeActive = identityScope.isActive
+            sessionScopeActive = sessionScope.isActive
+            delegateAtRestart = mesh.delegate
+            // The wiped store's gate stays closed.
+            admitted = store.addPrivateMessage(
+                "synthetic-peer",
+                com.bitchat.android.model.BitchatMessage(
+                    id = java.util.UUID.randomUUID().toString(),
+                    sender = "synthetic",
+                    content = "synthetic",
+                    timestamp = java.util.Date(),
+                    isPrivate = true,
+                ),
+            )
         }
-        rule.awaitChat()
+
+        panicToTheRestart(panicClear())
+
+        val left = restart.left!!
+        assertTrue(left.markerPending)
+        assertTrue(left.identityEnding)
+        assertFalse("no identity is built in the process a panic ran in", left.anIdentityCouldBeBuilt)
+        assertFalse(identityScopeActive)
+        assertFalse(sessionScopeActive)
+        assertNull("the stopped mesh reports to nobody", delegateAtRestart)
+        assertFalse(admitted)
+        assertTrue(store.privateMessages.value.isEmpty())
+        assertTrue("only the next process says how the panic ended", store.publicMessages.value.none { it.content == completed })
     }
 
     @Test
-    fun aPanicClearMovesTheSessionOntoTheNewMesh() {
+    fun aPanicAsksForTheRestartWhileTheAppIsStillInFront() {
         rule.awaitChat()
-        val before = sessionMesh()
+        val activity = rule.activity
+        var finishing = true
+        var state: Lifecycle.State? = null
+        restart.atRestart = {
+            finishing = activity.isFinishing
+            state = activity.lifecycle.currentState
+        }
 
-        panicAndAwaitTheNewIdentity()
+        panicToTheRestart(panicClear())
 
-        val after = sessionMesh()
-        val context = rule.activity.applicationContext
-        assertNotSame(before, after)
-        assertSame(meshServiceHolder().getUnifiedOrCreate(context), after)
-        assertNotEquals(before.myPeerID, after.myPeerID)
-        // The new mesh reports to the new session, and the old one to nobody.
-        rule.waitUntil(timeoutMillis = 5_000) { after.delegate === rule.activity.chatMeshDelegate.get() }
-        assertNull(before.delegate)
+        // The relaunch is asked for from a resumed Activity, which the system allows.
+        assertFalse(finishing)
+        assertEquals(Lifecycle.State.RESUMED, state)
+        assertEquals("and only reopens the app if it is still in front then", true, restart.reopenOnlyIfInFront)
     }
 
     @Test
-    fun aPanicClearReplacesTheIdentity() {
+    fun theLaunchAfterAPanicStartsOnANewIdentityAndSaysTheWipeCompleted() {
         rule.awaitChat()
         val graph = graph()
         val identity = graph.identityHolder().current
         val store = graph.appStateStore()
-        val directory = graph.contactDirectory()
-        val favorites = graph.favorites()
-        val spamFilter = graph.spamFilter()
-        val identityScope = graph.identityHolder().entryPoint<IdentityLifetimeEntryPoint>().scope()
-        val sessionHolder = sessionHolder()
-        val sessionScope = sessionHolder.entryPoint<ChatSessionLifetimeEntryPoint>().scope()
-        val sessionObject = sessionHolder.current
+        val before = sessionMesh()
+        val peerBefore = before.myPeerID
+        val completed = app.getString(R.string.system_panic_completed)
 
-        panicAndAwaitTheNewIdentity()
+        panicToTheRestart(panicClear())
+        assertTrue(restart.nextLaunch!!.foundPending)
+        assertTrue(restart.nextLaunch!!.markerClear)
 
-        assertNotSame(identity, graph.identityHolder().current)
-        assertNotSame(store, graph.appStateStore())
-        assertNotSame(directory, graph.contactDirectory())
-        assertNotSame(favorites, graph.favorites())
-        assertNotSame(spamFilter, graph.spamFilter())
-        assertNotSame(sessionObject, sessionHolder.current)
-        assertFalse(identityScope.isActive)
-        assertFalse(sessionScope.isActive)
-        assertTrue(graph.identityHolder().entryPoint<IdentityLifetimeEntryPoint>().scope().isActive)
-        assertTrue(sessionHolder.entryPoint<ChatSessionLifetimeEntryPoint>().scope().isActive)
-        // The old store's gate stays closed; only the new one admits messages.
-        val message = com.bitchat.android.model.BitchatMessage(
-            id = java.util.UUID.randomUUID().toString(),
-            sender = "synthetic",
-            content = "synthetic",
-            timestamp = java.util.Date(),
-            isPrivate = true,
-        )
-        assertFalse(store.addPrivateMessage("synthetic-peer", message))
-        assertTrue(graph.appStateStore().privateMessages.value.isEmpty())
-        // The outcome reached the new session's store, and from there the new session's state.
-        val completed = rule.activity.getString(R.string.system_panic_completed)
-        assertTrue(graph.appStateStore().publicMessages.value.any { it.content == completed })
-        rule.waitUntil(timeoutMillis = 5_000) {
-            var shown = false
-            rule.runOnUiThread { shown = session().chatState().messages.value.any { it.content == completed } }
-            shown
+        PanicRestart.openTheAppAgain().use { next ->
+            assertNotSame(identity, graph.identityHolder().current)
+            assertNotSame(store, graph.appStateStore())
+            val after = next.read { ChatSessionTestAccess.of(it).sessionMesh().unified }
+            assertNotSame(before, after)
+            assertNotEquals(peerBefore, after.myPeerID)
+            // The mesh reports to the new session, as on any launch.
+            PanicRestart.await("the mesh delegate") { next.read { after.delegate === it.chatMeshDelegate.get() } }
+            assertEquals(listOf<Any>(ChatRoute), next.read { it.navigator.snapshot() })
+            PanicRestart.await("the outcome in the first chat") {
+                next.read { ChatSessionTestAccess.of(it).chatState().messages.value.any { m -> m.content == completed } }
+            }
+            assertTrue(store.publicMessages.value.none { it.content == completed })
         }
-        assertTrue(store.publicMessages.value.none { it.content == completed })
     }
 
     @Test
-    fun aPanicClearKeepsTheAppRunning() {
+    fun aSecondPanicAfterTheNextLaunchEndsTheSameWay() {
         rule.awaitChat()
-        val activity = rule.activity
-        val process = Process.myPid()
-        val leftResumed = java.util.Collections.synchronizedList(ArrayList<Lifecycle.Event>())
-        rule.runOnUiThread {
-            activity.lifecycle.addObserver(
-                LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
-                        leftResumed += event
-                    }
-                },
-            )
+        panicToTheRestart(panicClear())
+
+        PanicRestart.openTheAppAgain().use { next ->
+            val secondStore = graph().appStateStore()
+            panicToTheRestart(next.read { ChatSessionTestAccess.of(it).panicClear() })
+
+            assertEquals(2, restart.requests)
+            assertFalse(restart.left!!.anIdentityCouldBeBuilt)
+            assertNotSame(secondStore, graph().appStateStore())
         }
-
-        panicAndAwaitTheNewIdentity()
-
-        assertSame(activity, rule.activity)
-        assertEquals(Lifecycle.State.RESUMED, rule.activityRule.scenario.state)
-        assertEquals(emptyList<Lifecycle.Event>(), leftResumed)
-        assertEquals(process, Process.myPid())
-        assertFalse(activity.isFinishing)
-        assertEquals(listOf<Any>(ChatRoute), rule.backStack())
-    }
-
-    @Test
-    fun aSecondPanicAfterTheFirstWorks() {
-        rule.awaitChat()
-        panicAndAwaitTheNewIdentity()
-        val firstNewStore = graph().appStateStore()
-        val firstNewMesh = sessionMesh()
-
-        panicAndAwaitTheNewIdentity()
-
-        assertNotSame(firstNewStore, graph().appStateStore())
-        assertNotSame(firstNewMesh, sessionMesh())
-        assertNotEquals(firstNewMesh.myPeerID, sessionMesh().myPeerID)
-        assertNull(firstNewMesh.delegate)
     }
 
     /** The draft is saved as it is typed, so it has to go from storage as well as from the screen. */
     @Test
-    fun aDraftHoldingPrivateTextDoesNotSurviveIntoTheNewSession() {
+    fun aDraftHoldingPrivateTextDoesNotSurviveThePanic() {
         rule.awaitChat()
         val draft = "synthetic private draft"
         rule.runOnUiThread { rule.activity.navigator.openPrivateChat(PEER) }
@@ -181,18 +211,22 @@ class PanicClearSessionTest {
         rule.waitForIdle()
         rule.onNode(hasSetTextAction() and hasText("")).performTextInput(draft)
         rule.waitUntil(timeoutMillis = 5_000) { drafts().isNotEmpty() }
+        var draftsOnDisk = true
+        restart.betweenProcesses = {
+            draftsOnDisk = File(app.dataDir, "shared_prefs").listFiles().orEmpty()
+                .any { it.readText().contains(draft) }
+        }
 
-        panicAndAwaitTheNewIdentity()
+        panicToTheRestart(panicClear())
 
-        assertEquals(emptyMap<String, String>(), drafts())
-        assertTrue(rule.onAllNodes(hasText(draft)).fetchSemanticsNodes().isEmpty())
-        rule.onNode(hasSetTextAction() and hasText("")).assertExists()
-
-        // Opening that conversation again finds nothing either.
-        rule.runOnUiThread { rule.activity.navigator.openPrivateChat(PEER) }
-        rule.waitUntil(timeoutMillis = 5_000) { rule.topOfStack() == PrivateChatRoute(PEER) }
-        rule.waitForIdle()
-        assertTrue(rule.onAllNodes(hasText(draft)).fetchSemanticsNodes().isEmpty())
+        assertFalse("the draft is off the disk before the restart", draftsOnDisk)
+        PanicRestart.openTheAppAgain().use { next ->
+            assertEquals(emptyMap<String, String>(), drafts())
+            // Opening that conversation again finds nothing either.
+            next.onActivity { it.navigator.openPrivateChat(PEER) }
+            PanicRestart.await("the private chat") { next.read { it.navigator.backStack.lastOrNull() } == PrivateChatRoute(PEER) }
+            assertEquals(emptyMap<String, String>(), drafts())
+        }
     }
 
     @Test
